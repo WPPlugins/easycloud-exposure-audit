@@ -3,7 +3,7 @@
  * Plugin Name:       EasyCloud Exposure Audit
  * Plugin URI:        https://easycloud.ws/exposure-audit
  * Description:       Detects the classic WordPress exposures (downloadable backup archives, PHP in uploads, stray wp-config copies, XML-RPC abuse, user enumeration) and hardens what a plugin safely can. It enforces what routes through PHP, reports stray files for you to remove, and writes the exact nginx or Apache rule for static exposures it can only detect.
- * Version:           1.0.6
+ * Version:           1.0.7
  * Requires at least: 5.8
  * Requires PHP:      7.4
  * Author:            Easy Cloud Solutions
@@ -25,7 +25,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'EASYCLOUD_EA_VERSION', '1.0.6' );
+define( 'EASYCLOUD_EA_VERSION', '1.0.7' );
 define( 'EASYCLOUD_EA_FILE', __FILE__ );
 define( 'EASYCLOUD_EA_DIR', plugin_dir_path( __FILE__ ) );
 define( 'EASYCLOUD_EA_OPTION', 'easycloud_ea_settings' );

@@ -378,8 +378,10 @@ class EasyCloud_EA_Scanner {
 				'code'   => "# 1) Add to the .htaccess in the WordPress root, above the WordPress block.\n"
 					. 'RedirectMatch 403 (?i)^' . $content . '/' . $backups . "/\n"
 					. ( $has_uploads ? 'RedirectMatch 403 (?i)^' . $uploads . '/' . $uploads_backups . "/\n" : '' )
-					. "RedirectMatch 403 (?i)/\\.git(?:/|$)\n"
-					. "<FilesMatch \"(?i)\\.(bak|save|orig|swp|sql|log)$\">\n"
+					. 'RedirectMatch 403 (?i)^' . $content . "/backup[-_]\n"
+					. "# Dotfiles (.git, .env and the rest), except /.well-known/, which certificate renewals use.\n"
+					. "RedirectMatch 403 (?i)/\\.(?!well-known/)\n"
+					. "<FilesMatch \"(?i)(?:\\.(?:bak|save|orig|old|swp|swo|sql|sql\\.gz|log)|~)$\">\n"
 					. "  Require all denied\n"
 					. "</FilesMatch>\n"
 					. "# If the site returns a 500 error after this, your host doesn't allow the next line. Remove it.\n"
@@ -393,12 +395,15 @@ class EasyCloud_EA_Scanner {
 
 		return array(
 			'server' => 'nginx',
-			'code'   => "# Add inside the site's server block, ABOVE the location that passes .php to PHP-FPM.\n"
-				. "# nginx uses the first matching regex location, so order matters.\n"
+			'code'   => "# Add inside the site's server block, ABOVE every other regex location: the one that passes\n"
+				. "# .php to PHP-FPM, and any static-file or caching one (it would serve a .gz or .jpg first).\n"
+				. "# nginx uses the first regex location that matches, so order matters.\n"
 				. 'location ~* ^' . $content . '/' . $backups . "/ { deny all; }\n"
 				. ( $has_uploads ? 'location ~* ^' . $uploads . '/' . $uploads_backups . "/ { deny all; }\n" : '' )
-				. "location ~ /\\.git { deny all; }\n"
-				. "location ~* \\.(?:bak|save|orig|swp|sql|log)$ { deny all; }\n"
+				. 'location ~* ^' . $content . "/backup[-_] { deny all; }\n"
+				. "# Dotfiles (.git, .env and the rest), except /.well-known/, which certificate renewals use.\n"
+				. "location ~ /\\.(?!well-known/) { deny all; }\n"
+				. "location ~* (?:\\.(?:bak|save|orig|old|swp|swo|sql|sql\\.gz|log)|~)$ { deny all; }\n"
 				. ( $has_uploads
 					? "# Never execute PHP from uploads (webshell containment).\n"
 						. 'location ~* ^' . $uploads . "/.*\\.(?:php[0-9]?|pht|phtml|phar)(?:$|/) { deny all; }\n"

@@ -4,7 +4,7 @@ Tags: security, hardening, xmlrpc, backup, nginx
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.6
+Stable tag: 1.0.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -42,6 +42,8 @@ for your server:
 * PHP files with code-execution patterns in the uploads folder.
 * A public `.git` folder.
 * Directory listings.
+
+The same rule also blocks more than the scan reports: other dotfiles such as `.env` (it leaves `/.well-known/` open), leftover copies anywhere on the site ending in `.bak`, `.old`, `.sql`, `.sql.gz` or `~`, and anything in the content folder whose name starts with `backup-` or `backup_`.
 
 Exposure Audit tests backup folders by requesting a real file inside them, not the
 folder. A blank `index.html` can make a folder look safe while its archives
@@ -111,6 +113,10 @@ does not follow links), and for an uploads folder too large to scan in full.
 A suspicious PHP file found elsewhere in uploads is still reported. Exposure Audit only requests your site's own addresses.
 
 == Changelog ==
+
+= 1.0.7 =
+* Change: the server rule blocks more than it did. It now covers every dotfile (such as `.env`), not only `.git`, and leaves `/.well-known/` open; files ending in `.old`, `.swo`, `.sql.gz` or `~`; and anything in the content folder whose name starts with `backup-` or `backup_`. The scan checks the same things as before.
+* Change: the nginx rule now says to place it above every other regex `location`, not only the PHP one. A static-file or caching `location` placed first would still serve a `.sql.gz` dump or a `.jpg` inside a blocked folder.
 
 = 1.0.6 =
 * Fix: on Windows servers the PHP-in-uploads check reported that the uploads folder could not be read and never scanned it. It now scans there as it does on Linux.
