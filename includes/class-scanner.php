@@ -40,6 +40,12 @@ class EasyCloud_EA_Scanner {
 	/** @var string Host of an address the scan refused to request since the last finding, because it is not this site's, or ''. */
 	private $other_host = '';
 
+	/** @var bool True when a probe since the last finding was answered with a Cloudflare challenge. */
+	private $challenged = false;
+
+	/** @var bool True when the control file was answered with a Cloudflare challenge. */
+	private $control_challenged = false;
+
 	/** Backup-plugin folders that sit in the content folder. */
 	const BACKUP_DIRS = array(
 		'updraft',           // UpdraftPlus
@@ -155,19 +161,26 @@ class EasyCloud_EA_Scanner {
 	const PHP_EXTENSIONS = array( 'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'pht', 'phtml', 'phar' );
 	/** Most PHP-like files the uploads check reads. */
 	const UPLOADS_MAX_PHP = 5000;
-	/** Most directory entries the uploads check walks. */
+	/** Most directory entries (files and folders) the uploads check walks. */
 	const UPLOADS_MAX_ENTRIES = 200000;
 
 	/**
-	 * True only for a file that halts at once: `<?php die;`, `<?php exit();`
-	 * or `<?php die('msg');`. A function whose name starts with die/exit, or
-	 * a call with arguments that run code, is not a guard.
+	 * True only for a file whose first statement halts and runs nothing:
+	 * `<?php die;`, `<?php exit();`, `<?php exit(0); ?>`, `<?php die('msg');`.
+	 * The argument may only be a whole number, a single-quoted string, or a
+	 * double-quoted string with no variable in it. A function whose name merely
+	 * starts with die or exit, or an argument that runs code, is not a guard.
 	 *
-	 * @param string $head
+	 * The quantifiers are possessive so a file padded with whitespace cannot make
+	 * the match slow. The statement must end in `;` or `?>` inside the part of
+	 * the file that was read: a file cut off mid-statement is not a guard.
+	 * Same pattern as Sentinel 1.0.4's collector; each plugin keeps its own copy.
+	 *
+	 * @param string $head Start of the file.
 	 * @return bool
 	 */
 	public static function is_halt_guard( $head ) {
-		return 1 === preg_match( '/^[ \t\r\n]*<\?php[ \t\r\n]+(?:die|exit)[ \t\r\n]*(?:\([ \t\r\n]*(?:\'[^\'\\\\]*\'|"[^"\\\\$]*")?[ \t\r\n]*\))?[ \t\r\n]*;/i', (string) $head );
+		return 1 === preg_match( '/^[ \t\r\n]*+<\?php[ \t\r\n]++(?:die|exit)[ \t\r\n]*+(?:\([ \t\r\n]*+(?:\'(?:[^\'\\\\]|\\\\.)*+\'|"(?:[^"\\\\$]|\\\\.)*+"|[+-]?[0-9]++)?+[ \t\r\n]*+\))?+[ \t\r\n]*+(?:;|\?>)/is', (string) $head );
 	}
 
 	private function check_php_in_uploads() {
@@ -180,15 +193,45 @@ class EasyCloud_EA_Scanner {
 		$n         = 0; // PHP-like files read
 		$walked    = 0; // all entries visited
 		$truncated = false;
+		// A folder that can be listed but not entered (no execute permission) yields
+		// names the walk cannot stat: every file would be skipped and read as clean.
+		if ( is_dir( $base ) && ( ! is_readable( $base ) || ! is_executable( $base ) ) ) {
+			return $this->unknown( 'php_uploads', $label, __( 'The uploads folder could not be read.', 'easycloud-exposure-audit' ) );
+		}
 		if ( is_dir( $base ) ) {
 			try {
-				$it = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $base, FilesystemIterator::SKIP_DOTS ) );
+				// SELF_FIRST shows each folder before its contents. A folder that cannot
+				// be opened, whatever the reason, is skipped instead of ending the walk,
+				// and the iterator remembers that it skipped one (as in Sentinel 1.0.4).
+				$it = new class( new RecursiveDirectoryIterator( $base, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::SELF_FIRST ) extends RecursiveIteratorIterator {
+					/** @var bool */
+					public $skipped = false;
+
+					#[\ReturnTypeWillChange]
+					public function callGetChildren() {
+						try {
+							return parent::callGetChildren();
+						} catch ( \Exception $e ) {
+							$this->skipped = true;
+							return new RecursiveArrayIterator( array() );
+						}
+					}
+				};
 				foreach ( $it as $f ) {
 					// Bound the walk on huge media libraries, but count only PHP
 					// candidates against the read cap: images must not use it up.
 					if ( ++$walked > self::UPLOADS_MAX_ENTRIES ) {
 						$truncated = true;
 						break;
+					}
+					if ( $f->isDir() ) {
+						// A folder needs both permissions: read to list it, execute to reach its files.
+						// A linked folder is not followed (it may lead anywhere), yet a web server
+						// may serve what is in it: either way its contents go unchecked.
+						if ( $f->isLink() || ! $f->isReadable() || ! $f->isExecutable() ) {
+							$truncated = true;
+						}
+						continue;
 					}
 					if ( ! $f->isFile() || ! in_array( strtolower( $f->getExtension() ), self::PHP_EXTENSIONS, true ) ) {
 						continue;
@@ -207,6 +250,9 @@ class EasyCloud_EA_Scanner {
 						$hits[] = str_replace( wp_normalize_path( $base ), 'uploads', wp_normalize_path( $f->getPathname() ) );
 					}
 				}
+				if ( $it->skipped ) {
+					$truncated = true;
+				}
 			} catch ( \Exception $e ) {
 				return $this->unknown( 'php_uploads', $label, __( 'The uploads folder could not be read.', 'easycloud-exposure-audit' ) );
 			}
@@ -222,7 +268,7 @@ class EasyCloud_EA_Scanner {
 			);
 		}
 		if ( $truncated ) {
-			return $this->unknown( 'php_uploads', $label, __( 'The uploads folder is too large, or has unreadable PHP files, so it was not fully scanned. No suspicious PHP was found in the part that was checked.', 'easycloud-exposure-audit' ) );
+			return $this->unknown( 'php_uploads', $label, __( 'The uploads folder is too large, or has linked folders, or folders or PHP files the scan cannot read, so it was not fully scanned. No suspicious PHP was found in the part that was checked.', 'easycloud-exposure-audit' ) );
 		}
 		return $this->finding( 'php_uploads', $label, 'ok', __( 'No suspicious PHP in the uploads folder.', 'easycloud-exposure-audit' ) );
 	}
@@ -528,8 +574,12 @@ class EasyCloud_EA_Scanner {
 	private function loopback_status() {
 		if ( null === $this->control_code ) {
 			// site_url(), not includes_url(): CDN plugins filter includes_url() to
-			// another host, whose 200 would hide a block on this one.
-			$this->control_code = $this->head_code( site_url( WPINC . '/' . self::CONTROL_FILE ) );
+			// another host, whose 200 would hide a block on this one. The query string
+			// is new each scan, so a CDN cache cannot answer for the web server.
+			$url                      = add_query_arg( 'easycloud_ea_scan', wp_generate_password( 12, false ), site_url( WPINC . '/' . self::CONTROL_FILE ) );
+			$this->challenged         = false;
+			$this->control_code       = $this->head_code( $url );
+			$this->control_challenged = $this->challenged;
 		}
 		return $this->control_code;
 	}
@@ -548,7 +598,15 @@ class EasyCloud_EA_Scanner {
 			if ( is_wp_error( $resp ) ) {
 				return 0;
 			}
-			$code     = (int) wp_remote_retrieve_response_code( $resp );
+			$code = (int) wp_remote_retrieve_response_code( $resp );
+			// A Cloudflare challenge page says nothing about the file: Cloudflare judged
+			// the server's own request, which no visitor makes.
+			$mitigated = wp_remote_retrieve_header( $resp, 'cf-mitigated' );
+			$mitigated = is_array( $mitigated ) ? implode( ',', $mitigated ) : (string) $mitigated;
+			if ( false !== stripos( $mitigated, 'challenge' ) ) {
+				$this->challenged = true;
+				return 0;
+			}
 			$location = wp_remote_retrieve_header( $resp, 'location' );
 			$location = is_array( $location ) ? (string) reset( $location ) : (string) $location;
 			if ( $code < 300 || $code > 399 ) {
@@ -632,7 +690,9 @@ class EasyCloud_EA_Scanner {
 	}
 
 	private function unknown( $id, $label, $detail = '' ) {
-		if ( '' === $detail && $this->control_code && 200 !== $this->control_code ) {
+		if ( '' === $detail && ( $this->challenged || $this->control_challenged ) ) {
+			$detail = __( 'Could not check: Cloudflare answered the scan with a challenge page. The scan\'s requests come from the server itself, which Cloudflare judges differently from visitors. Let the server\'s own address through, then scan again.', 'easycloud-exposure-audit' );
+		} elseif ( '' === $detail && $this->control_code && 200 !== $this->control_code ) {
 			$detail = sprintf(
 				/* translators: %d: HTTP status code */
 				__( 'Could not check: a public WordPress core file returned HTTP %d to the scan, so a CDN, firewall or security plugin is answering instead of the web server. Allow requests from the server to itself, then scan again.', 'easycloud-exposure-audit' ),
@@ -663,6 +723,7 @@ class EasyCloud_EA_Scanner {
 		$this->redirected_to = '';
 		$this->redirect_loop = false;
 		$this->other_host    = '';
+		$this->challenged    = false;
 		return array(
 			'id'     => $id,
 			'label'  => $label,
