@@ -4,7 +4,7 @@ Tags: security, hardening, xmlrpc, backup, nginx
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.5
+Stable tag: 1.0.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -111,6 +111,9 @@ does not follow links), and for an uploads folder too large to scan in full.
 A suspicious PHP file found elsewhere in uploads is still reported. Exposure Audit only requests your site's own addresses.
 
 == Changelog ==
+
+= 1.0.6 =
+* Fix: on Windows servers the PHP-in-uploads check reported that the uploads folder could not be read and never scanned it. It now scans there as it does on Linux.
 
 = 1.0.5 =
 * Fix: a log file in uploads that halts on its first line, such as `<?php exit(0); ?>`, is no longer reported as a possible webshell when its logged text mentions `eval(` or a request variable.

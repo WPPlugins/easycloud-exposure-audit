@@ -195,7 +195,7 @@ class EasyCloud_EA_Scanner {
 		$truncated = false;
 		// A folder that can be listed but not entered (no execute permission) yields
 		// names the walk cannot stat: every file would be skipped and read as clean.
-		if ( is_dir( $base ) && ( ! is_readable( $base ) || ! is_executable( $base ) ) ) {
+		if ( is_dir( $base ) && ! self::can_enter( is_readable( $base ), is_executable( $base ) ) ) {
 			return $this->unknown( 'php_uploads', $label, __( 'The uploads folder could not be read.', 'easycloud-exposure-audit' ) );
 		}
 		if ( is_dir( $base ) ) {
@@ -228,7 +228,7 @@ class EasyCloud_EA_Scanner {
 						// A folder needs both permissions: read to list it, execute to reach its files.
 						// A linked folder is not followed (it may lead anywhere), yet a web server
 						// may serve what is in it: either way its contents go unchecked.
-						if ( $f->isLink() || ! $f->isReadable() || ! $f->isExecutable() ) {
+						if ( $f->isLink() || ! self::can_enter( $f->isReadable(), $f->isExecutable() ) ) {
 							$truncated = true;
 						}
 						continue;
@@ -648,6 +648,19 @@ class EasyCloud_EA_Scanner {
 			return $p['scheme'] . '://' . $p['host'] . ( isset( $p['port'] ) ? ':' . $p['port'] : '' ) . $location;
 		}
 		return 1 === preg_match( '#^https?://#i', $location ) ? $location : '';
+	}
+
+	/**
+	 * Whether a folder's contents can be reached: read permission to list it and
+	 * execute permission to reach its files. On Windows PHP answers the execute
+	 * test for program files only, never for a folder, so read alone decides there.
+	 *
+	 * @param bool $readable   Result of the read test.
+	 * @param bool $executable Result of the execute test.
+	 * @return bool
+	 */
+	private static function can_enter( $readable, $executable ) {
+		return $readable && ( '\\' === DIRECTORY_SEPARATOR || $executable );
 	}
 
 	/** True when a host is this site's own, by its WordPress address or its site address. */
