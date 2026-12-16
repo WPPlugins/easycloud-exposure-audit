@@ -63,6 +63,15 @@ class EasyCloud_EA_Scanner {
 	/** Files backup plugins drop in their folders that leak nothing. */
 	const HARMLESS_FILES = array( '.htaccess', 'index.html', 'index.php', 'web.config', '.donotbackup' );
 
+	/** Backup archive extensions, tested first in a backup folder. */
+	const ARCHIVE_EXTENSIONS = array( 'zip', 'gz', 'tgz', 'tar', 'sql', 'wpress', 'daf', 'bak', '7z', 'rar' );
+
+	/** Most files requested in one backup folder (one per extension), so the scan's requests stay bounded. */
+	const PROBES_PER_DIR = 5;
+
+	/** Folder levels searched below a backup folder. */
+	const PROBE_DEPTH = 2;
+
 	/** Stray sensitive files to report when found in the WordPress root. */
 	const STRAY_FILES = array(
 		'wp-config.php.bak',
@@ -103,26 +112,41 @@ class EasyCloud_EA_Scanner {
 		$unknown    = array();
 		$unserved   = array();
 		$unreadable = array();
+		$partial    = array();
 		foreach ( $this->backup_dirs() as $dir ) {
-			$probe = $this->probe_file( $dir['path'] );
-			if ( null === $probe ) {
-				continue; // empty folder: nothing to leak right now
-			}
+			$probe = $this->probe_files( $dir['path'] );
 			if ( false === $probe ) {
 				$unreadable[] = $dir['name']; // PHP cannot list it, so its files cannot be tested
 				continue;
+			}
+			if ( ! $probe['files'] && ! $probe['more'] ) {
+				continue; // empty folder: nothing to leak right now
 			}
 			if ( '' === $dir['url'] ) {
 				$unserved[] = $dir['name']; // no address on this site to request it at
 				continue;
 			}
 			// Name the folder by its web path, which is what a visitor would request.
-			$name = ltrim( (string) wp_parse_url( $dir['url'], PHP_URL_PATH ), '/' );
-			$code = $this->self_head( $dir['url'] . '/' . rawurlencode( $probe ) );
-			if ( 200 === $code ) {
+			$name   = ltrim( (string) wp_parse_url( $dir['url'], PHP_URL_PATH ), '/' );
+			$served = false;
+			$failed = false;
+			foreach ( $probe['files'] as $rel ) {
+				$code = $this->self_head( $dir['url'] . '/' . implode( '/', array_map( 'rawurlencode', explode( '/', $rel ) ) ) );
+				if ( 200 === $code ) {
+					$served = true;
+					break;
+				}
+				if ( 0 === $code ) {
+					$failed = true; // the requests are not answering, so stop: each can take 8 seconds
+					break;
+				}
+			}
+			if ( $served ) {
 				$exposed[] = $name;
-			} elseif ( 0 === $code ) {
+			} elseif ( $failed ) {
 				$unknown[] = $name;
+			} elseif ( $probe['more'] ) {
+				$partial[] = $name; // none of the tested files downloads, but not every kind was tested
 			}
 		}
 		if ( $exposed ) {
@@ -146,6 +170,15 @@ class EasyCloud_EA_Scanner {
 				sprintf( __( 'Could not check %s: PHP cannot read the folder, so the scan cannot pick a file in it to test.', 'easycloud-exposure-audit' ), implode( ', ', $unreadable ) )
 			);
 		}
+		if ( $partial ) {
+			return $this->unknown(
+				'backup_dirs',
+				$label,
+				/* translators: 1: comma-separated list of folders, 2: number of files, 3: number of folder levels */
+				sprintf( __( 'Could not fully check %1$s: the scan tests up to %2$d kinds of file per folder, %3$d folder levels deep, and these folders hold more. None of the files tested downloads. Check by hand whether the others do, or deploy the server rule below.', 'easycloud-exposure-audit' ), implode( ', ', $partial ), self::PROBES_PER_DIR, self::PROBE_DEPTH ),
+				'server_rule'
+			);
+		}
 		if ( $unserved ) {
 			return $this->unknown(
 				'backup_dirs',
@@ -159,8 +192,25 @@ class EasyCloud_EA_Scanner {
 
 	/** Extensions a web server may run as PHP. */
 	const PHP_EXTENSIONS = array( 'php', 'php3', 'php4', 'php5', 'php7', 'php8', 'pht', 'phtml', 'phar' );
-	/** Most PHP-like files the uploads check reads. */
+	/** Most PHP-like and server config files the uploads check reads. */
 	const UPLOADS_MAX_PHP = 5000;
+	/** Bytes read from each file. A larger file is never called harmless. */
+	const READ_BYTES = 1048576;
+	/** Files larger than this are matched as text, not tokenized: tokenizing 1 MB can take 200 MB of memory. */
+	const TOKENIZE_BYTES = 262144;
+	/** Seconds the uploads check may take; the screen waits for it. */
+	const UPLOADS_MAX_SECONDS = 10;
+
+	/** Functions whose call, in an uploads file, marks it suspicious. Same list as Fleet Report 1.1.3. */
+	const DANGEROUS_CALLS = array(
+		'eval', 'assert', 'system', 'exec', 'shell_exec', 'passthru', 'popen', 'proc_open', 'pcntl_exec',
+		'create_function', 'call_user_func', 'call_user_func_array', 'base64_decode', 'gzinflate',
+		'gzuncompress', 'gzdecode', 'str_rot13', 'move_uploaded_file', 'file_put_contents', 'fwrite',
+		'getallheaders', 'apache_request_headers', 'filter_input',
+	);
+
+	/** Request input that a file in uploads has no business reading. */
+	const SUPERGLOBALS = array( '$_post', '$_get', '$_request', '$_cookie', '$_files', '$_server', '$_env', '$globals' );
 	/** Most directory entries (files and folders) the uploads check walks. */
 	const UPLOADS_MAX_ENTRIES = 200000;
 
@@ -189,8 +239,10 @@ class EasyCloud_EA_Scanner {
 		if ( '' === $base ) {
 			return $this->unknown( 'php_uploads', $label, __( 'The uploads folder could not be located.', 'easycloud-exposure-audit' ) );
 		}
+		$started   = microtime( true );
 		$hits      = array();
-		$n         = 0; // PHP-like files read
+		$code      = array();
+		$n         = 0; // PHP-like and config files read
 		$walked    = 0; // all entries visited
 		$truncated = false;
 		// A folder that can be listed but not entered (no execute permission) yields
@@ -233,7 +285,8 @@ class EasyCloud_EA_Scanner {
 						}
 						continue;
 					}
-					if ( ! $f->isFile() || ! in_array( strtolower( $f->getExtension() ), self::PHP_EXTENSIONS, true ) ) {
+					$kind = $f->isFile() ? self::file_kind( $f->getFilename() ) : '';
+					if ( '' === $kind ) {
 						continue;
 					}
 					if ( ++$n > self::UPLOADS_MAX_PHP ) {
@@ -244,10 +297,29 @@ class EasyCloud_EA_Scanner {
 						$truncated = true; // a PHP file we cannot read is unchecked
 						continue;
 					}
-					$head = file_get_contents( $f->getPathname(), false, null, 0, 4096 ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file, first 4 KB only.
-					if ( false !== $head && ! self::is_halt_guard( $head )
-						&& preg_match( '/eval\s*\(|base64_decode|shell_exec|\$_(POST|GET|REQUEST|FILES)/i', $head ) ) {
-						$hits[] = str_replace( wp_normalize_path( $base ), 'uploads', wp_normalize_path( $f->getPathname() ) );
+					$head = file_get_contents( $f->getPathname(), false, null, 0, self::READ_BYTES ); // phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- local file, first 1 MB only.
+					if ( false === $head ) {
+						$truncated = true;
+						continue;
+					}
+					if ( 'config' === $kind ) {
+						$class = self::enables_php( $head ) ? 'suspicious' : '';
+						if ( '' === $class && strlen( $head ) >= self::READ_BYTES ) {
+							$truncated = true; // the rest of a config file this long went unread
+						}
+					} else {
+						$class = self::classify( $head, strlen( $head ) < self::READ_BYTES );
+					}
+					$rel = str_replace( wp_normalize_path( $base ), 'uploads', wp_normalize_path( $f->getPathname() ) );
+					if ( 'suspicious' === $class ) {
+						$hits[] = $rel;
+					} elseif ( 'code' === $class ) {
+						$code[] = $rel;
+					}
+					// Reading files is the slow part, so look at the clock after each one.
+					if ( microtime( true ) - $started >= self::UPLOADS_MAX_SECONDS ) {
+						$truncated = true;
+						break;
 					}
 				}
 				if ( $it->skipped ) {
@@ -263,14 +335,165 @@ class EasyCloud_EA_Scanner {
 				$label,
 				'fail',
 				/* translators: %s: comma-separated list of file paths */
-				sprintf( __( 'PHP files with code-execution patterns found in uploads: %s. Investigate them as possible webshells.', 'easycloud-exposure-audit' ), implode( ', ', array_slice( $hits, 0, 10 ) ) ),
+				sprintf( __( 'Files in uploads that run dangerous code, or server config there that makes PHP run: %s. Investigate them as possible webshells.', 'easycloud-exposure-audit' ), implode( ', ', array_slice( $hits, 0, 10 ) ) ),
 				'server_rule'
 			);
 		}
 		if ( $truncated ) {
-			return $this->unknown( 'php_uploads', $label, __( 'The uploads folder is too large, or has linked folders, or folders or PHP files the scan cannot read, so it was not fully scanned. No suspicious PHP was found in the part that was checked.', 'easycloud-exposure-audit' ) );
+			$detail = __( 'The uploads folder is too large or too slow to scan in time, or has linked folders, or folders or files the scan cannot read, so it was not fully scanned. No suspicious PHP was found in the part that was checked.', 'easycloud-exposure-audit' );
+			if ( $code ) {
+				/* translators: %s: comma-separated list of file paths */
+				$detail .= ' ' . sprintf( __( 'PHP files that run code were found: %s. Uploads should hold no PHP.', 'easycloud-exposure-audit' ), implode( ', ', array_slice( $code, 0, 10 ) ) );
+			}
+			return $this->unknown( 'php_uploads', $label, $detail, $code ? 'server_rule' : 'none' );
 		}
-		return $this->finding( 'php_uploads', $label, 'ok', __( 'No suspicious PHP in the uploads folder.', 'easycloud-exposure-audit' ) );
+		if ( $code ) {
+			return $this->finding(
+				'php_uploads',
+				$label,
+				'warn',
+				/* translators: %s: comma-separated list of file paths */
+				sprintf( __( 'PHP files that run code are in uploads: %s. Uploads should hold no PHP. Check what put them there.', 'easycloud-exposure-audit' ), implode( ', ', array_slice( $code, 0, 10 ) ) ),
+				'server_rule'
+			);
+		}
+		return $this->finding( 'php_uploads', $label, 'ok', __( 'No PHP that runs code in the uploads folder.', 'easycloud-exposure-audit' ) );
+	}
+
+	/**
+	 * What a file in uploads is to the scan: "php" when any dotted part of its
+	 * name after the first is a PHP extension (x.php, x.php.jpg, which some
+	 * Apache setups run), "config" for .htaccess, .user.ini and php.ini (which
+	 * PHP-CGI reads from the script's folder), else "". Same as Fleet Report 1.1.3.
+	 *
+	 * @param string $name File name.
+	 * @return string
+	 */
+	private static function file_kind( $name ) {
+		$name = strtolower( (string) $name );
+		if ( in_array( $name, array( '.htaccess', '.user.ini', 'php.ini' ), true ) ) {
+			return 'config';
+		}
+		$parts = explode( '.', $name );
+		array_shift( $parts );
+		return array_intersect( $parts, self::PHP_EXTENSIONS ) ? 'php' : '';
+	}
+
+	/**
+	 * Whether server config text can make PHP run from uploads: a handler or
+	 * type whose value names PHP, FastCGI or a proxy (ForceType, SetHandler,
+	 * AddHandler, AddType, anywhere on a line), a prepended or appended file,
+	 * short tags, or the engine switched on. A handler of another kind, such as
+	 * a security plugin's "AddHandler cgi-script .php", or "engine off", is not.
+	 */
+	private static function enables_php( $text ) {
+		return 1 === preg_match( '/\b(?:AddHandler|SetHandler|AddType|ForceType)\s+["\']?[^\s"\']*(?:php|fcgi|proxy:)|auto_(?:prepend|append)_file|short_open_tag\s*=?\s*["\']?(?:1|on|true|yes)\b|\bengine\s*=?\s*(?:1|on|true|yes)\b/i', (string) $text );
+	}
+
+	/**
+	 * Classifies the start of a PHP-like file: "guard", "inert" (only tags,
+	 * comments and HTML), "suspicious" (a dangerous call or request input) or
+	 * "code" (anything else that runs). A file not read whole is never inert.
+	 * Same as Fleet Report 1.1.3, except that a file over TOKENIZE_BYTES is
+	 * matched as text, to bound memory; each plugin keeps its own copy (ADR 0001).
+	 *
+	 * @param string $content  Start of the file.
+	 * @param bool   $complete Whether $content is the whole file.
+	 * @return string
+	 */
+	private static function classify( $content, $complete ) {
+		if ( self::is_halt_guard( $content ) ) {
+			return 'guard';
+		}
+		if ( ! function_exists( 'token_get_all' ) || strlen( $content ) > self::TOKENIZE_BYTES ) {
+			return self::classify_text( $content, $complete );
+		}
+		$tokens = token_get_all( $content );
+		$skip   = array( T_OPEN_TAG, T_CLOSE_TAG, T_WHITESPACE, T_COMMENT, T_DOC_COMMENT );
+		$runs   = false;
+		foreach ( $tokens as $i => $t ) {
+			if ( ! is_array( $t ) ) {
+				// A backtick runs a shell command; a lone $ starts a variable variable.
+				if ( '`' === $t || '$' === $t ) {
+					return 'suspicious';
+				}
+				$runs = true;
+				continue;
+			}
+			if ( in_array( $t[0], $skip, true ) ) {
+				continue;
+			}
+			if ( T_INLINE_HTML === $t[0] ) {
+				// "<?" read as HTML still runs where short tags are on: judge the text instead.
+				if ( false !== strpos( $t[1], '<?' ) ) {
+					return self::classify_text( $content, $complete );
+				}
+				continue;
+			}
+			$runs = true;
+			$text = strtolower( $t[1] );
+			// The last part of a name, so \system and (PHP 8) namespace\system read as system.
+			$name = substr( (string) strrchr( '\\' . $text, '\\' ), 1 );
+			$j    = self::next_index( $tokens, $i );
+			$next = $j < 0 ? null : $tokens[ $j ];
+			switch ( $t[0] ) {
+				case T_EVAL:
+					return 'suspicious';
+				case T_INCLUDE:
+				case T_INCLUDE_ONCE:
+				case T_REQUIRE:
+				case T_REQUIRE_ONCE:
+					// include $x; or include( $x );
+					if ( '(' === $next ) {
+						$j    = self::next_index( $tokens, $j );
+						$next = $j < 0 ? null : $tokens[ $j ];
+					}
+					if ( is_array( $next ) && T_VARIABLE === $next[0] ) {
+						return 'suspicious';
+					}
+					break;
+				case T_VARIABLE:
+					if ( '(' === $next || in_array( $text, self::SUPERGLOBALS, true ) ) {
+						return 'suspicious';
+					}
+					break;
+				case T_CONSTANT_ENCAPSED_STRING:
+				case T_ENCAPSED_AND_WHITESPACE:
+					if ( false !== strpos( $text, 'php://input' ) ) {
+						return 'suspicious';
+					}
+					break;
+				default:
+					if ( '(' === $next && in_array( $name, self::DANGEROUS_CALLS, true ) ) {
+						return 'suspicious';
+					}
+			}
+		}
+		return ( $runs || ! $complete ) ? 'code' : 'inert';
+	}
+
+	/**
+	 * Text-only stand-in for classify(), used without the tokenizer or when
+	 * short tags may apply. Comments are not stripped, so a match in a comment
+	 * reads as suspicious: a false alarm, never a false "clean".
+	 */
+	private static function classify_text( $content, $complete ) {
+		$calls = implode( '|', self::DANGEROUS_CALLS );
+		if ( preg_match( '/\b(?:' . $calls . ')\s*\(|`|\$\s*[{$]|\$\w+\s*\(|\$_(?:POST|GET|REQUEST|COOKIE|FILES|SERVER|ENV)\b|\$GLOBALS\b|php:\/\/input|\b(?:include|require)(?:_once)?[\s(]*\$/i', $content ) ) {
+			return 'suspicious';
+		}
+		return ( false !== strpos( $content, '<?' ) || ! $complete ) ? 'code' : 'inert';
+	}
+
+	/** Index of the next token after $i that is not whitespace or a comment, or -1. */
+	private static function next_index( array $tokens, $i ) {
+		$count = count( $tokens );
+		for ( $j = $i + 1; $j < $count; $j++ ) {
+			if ( ! is_array( $tokens[ $j ] ) || ! in_array( $tokens[ $j ][0], array( T_WHITESPACE, T_COMMENT, T_DOC_COMMENT ), true ) ) {
+				return $j;
+			}
+		}
+		return -1;
 	}
 
 	private function check_stray_files() {
@@ -522,21 +745,63 @@ class EasyCloud_EA_Scanner {
 		return trailingslashit( ABSPATH );
 	}
 
-	/** First file in a folder that would leak something if served; null when there is none, false when the folder cannot be read. */
-	private function probe_file( $dir ) {
-		$names = scandir( $dir );
-		if ( false === $names ) {
-			return false;
-		}
-		foreach ( $names as $name ) {
-			if ( '.' === $name || '..' === $name || in_array( strtolower( $name ), self::HARMLESS_FILES, true ) ) {
+	/**
+	 * Files in a backup folder to request, searching PROBE_DEPTH folder levels
+	 * down: one per extension, archive extensions first, PROBES_PER_DIR at most.
+	 * A server rule usually blocks by extension, so one file of each kind
+	 * stands for the rest. "more" is true when something went untested: a
+	 * deeper or unreadable or linked folder, or more kinds of file than fit.
+	 *
+	 * @param string $dir Absolute folder path.
+	 * @return array{files:string[],more:bool}|false Paths relative to $dir; false when $dir cannot be read.
+	 */
+	private function probe_files( $dir ) {
+		$by_ext = array();
+		$more   = false;
+		$queue  = array( array( '', 0 ) );
+		while ( $queue ) {
+			list( $rel, $depth ) = array_shift( $queue );
+			$names = scandir( '' === $rel ? $dir : $dir . '/' . $rel );
+			if ( false === $names ) {
+				if ( '' === $rel ) {
+					return false;
+				}
+				$more = true;
 				continue;
 			}
-			if ( is_file( $dir . '/' . $name ) ) {
-				return $name;
+			foreach ( $names as $name ) {
+				if ( '.' === $name || '..' === $name || in_array( strtolower( $name ), self::HARMLESS_FILES, true ) ) {
+					continue;
+				}
+				$sub  = '' === $rel ? $name : $rel . '/' . $name;
+				$path = $dir . '/' . $sub;
+				if ( is_dir( $path ) ) {
+					// A linked folder is not followed: it may lead anywhere.
+					if ( $depth < self::PROBE_DEPTH && ! is_link( $path ) ) {
+						$queue[] = array( $sub, $depth + 1 );
+					} else {
+						$more = true;
+					}
+				} elseif ( is_file( $path ) ) {
+					$ext = strtolower( (string) pathinfo( $name, PATHINFO_EXTENSION ) );
+					if ( ! isset( $by_ext[ $ext ] ) ) {
+						$by_ext[ $ext ] = $sub;
+					}
+				} else {
+					$more = true; // listed but not reachable (a folder PHP can read but not enter)
+				}
 			}
 		}
-		return null;
+		// Archive extensions first, in the order listed, then the rest.
+		$order = array_merge( array_intersect( self::ARCHIVE_EXTENSIONS, array_keys( $by_ext ) ), array_diff( array_keys( $by_ext ), self::ARCHIVE_EXTENSIONS ) );
+		$files = array();
+		foreach ( $order as $ext ) {
+			$files[] = $by_ext[ $ext ];
+		}
+		return array(
+			'files' => array_slice( $files, 0, self::PROBES_PER_DIR ),
+			'more'  => $more || count( $files ) > self::PROBES_PER_DIR,
+		);
 	}
 
 	/** URL path without trailing slash, regex-quoted, e.g. "/wp-content". */
@@ -707,7 +972,7 @@ class EasyCloud_EA_Scanner {
 		return (string) wp_remote_retrieve_body( $resp );
 	}
 
-	private function unknown( $id, $label, $detail = '' ) {
+	private function unknown( $id, $label, $detail = '', $fix = 'none' ) {
 		if ( '' === $detail && ( $this->challenged || $this->control_challenged ) ) {
 			$detail = __( 'Could not check: Cloudflare answered the scan with a challenge page. The scan\'s requests come from the server itself, which Cloudflare judges differently from visitors. Let the server\'s own address through, then scan again.', 'easycloud-exposure-audit' );
 		} elseif ( '' === $detail && $this->control_code && 200 !== $this->control_code ) {
@@ -733,7 +998,7 @@ class EasyCloud_EA_Scanner {
 		} elseif ( '' === $detail ) {
 			$detail = __( 'Could not check: the site\'s request to itself failed or got an unexpected response. Loopback requests may be blocked or rate-limited by the host or a firewall.', 'easycloud-exposure-audit' );
 		}
-		return $this->finding( $id, $label, 'unknown', $detail );
+		return $this->finding( $id, $label, 'unknown', $detail, $fix );
 	}
 
 	private function finding( $id, $label, $status, $detail, $fix = 'none' ) {

@@ -26,6 +26,8 @@ class EasyCloud_EA_Admin {
 
 	public function hooks() {
 		add_action( 'admin_menu', array( $this, 'menu' ) );
+		// options.php checks this capability before saving the settings group.
+		add_filter( 'option_page_capability_easycloud_ea_group', array( $this, 'capability' ) );
 		add_action( 'admin_init', array( $this, 'register' ) );
 		add_action( 'admin_post_easycloud_ea_rescan', array( $this, 'handle_rescan' ) );
 		add_filter(
@@ -38,7 +40,7 @@ class EasyCloud_EA_Admin {
 		add_management_page(
 			__( 'EasyCloud Exposure Audit', 'easycloud-exposure-audit' ),
 			__( 'EasyCloud Exposure Audit', 'easycloud-exposure-audit' ),
-			'manage_options',
+			$this->capability(),
 			'easycloud-exposure-audit',
 			array( $this, 'render' )
 		);
@@ -50,6 +52,15 @@ class EasyCloud_EA_Admin {
 			EASYCLOUD_EA_OPTION,
 			array( 'sanitize_callback' => array( $this, 'sanitize' ) )
 		);
+	}
+
+	/**
+	 * Who may use the screen. On multisite the scan describes the whole install
+	 * (the WordPress root, the main site's backups), so only a network
+	 * administrator may.
+	 */
+	public function capability() {
+		return is_multisite() ? 'manage_network_options' : 'manage_options';
 	}
 
 	public function settings_link( $links ) {
@@ -69,7 +80,7 @@ class EasyCloud_EA_Admin {
 
 	/** "Scan again": drop the kept result so the next load of the screen runs a fresh scan. */
 	public function handle_rescan() {
-		if ( ! current_user_can( 'manage_options' ) || ! check_admin_referer( 'easycloud_ea_rescan' ) ) {
+		if ( ! current_user_can( $this->capability() ) || ! check_admin_referer( 'easycloud_ea_rescan' ) ) {
 			wp_die( esc_html__( 'Not allowed.', 'easycloud-exposure-audit' ), '', array( 'response' => 403 ) );
 		}
 		delete_transient( self::SCAN_CACHE );
@@ -135,7 +146,7 @@ class EasyCloud_EA_Admin {
 	}
 
 	public function render() {
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! current_user_can( $this->capability() ) ) {
 			return;
 		}
 		$s        = $this->settings;

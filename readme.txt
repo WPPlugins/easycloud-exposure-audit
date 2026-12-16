@@ -4,7 +4,7 @@ Tags: security, hardening, xmlrpc, backup, nginx
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.7
+Stable tag: 1.0.8
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -39,15 +39,20 @@ Exposure Audit doesn't pretend otherwise. It finds these exposures and writes th
 for your server:
 
 * Backup archives that download over the web, from UpdraftPlus, Duplicator, All-in-One WP Migration and BackWPup.
-* PHP files with code-execution patterns in the uploads folder.
+* PHP files in the uploads folder: a FAIL for dangerous calls or request input (possible webshells), a WARN for any other PHP that runs, and a FAIL for a `.htaccess`, `.user.ini` or `php.ini` there that makes PHP run.
 * A public `.git` folder.
 * Directory listings.
 
 The same rule also blocks more than the scan reports: other dotfiles such as `.env` (it leaves `/.well-known/` open), leftover copies anywhere on the site ending in `.bak`, `.old`, `.sql`, `.sql.gz` or `~`, and anything in the content folder whose name starts with `backup-` or `backup_`.
 
-Exposure Audit tests backup folders by requesting a real file inside them, not the
+Exposure Audit tests backup folders by requesting real files inside them, not the
 folder. A blank `index.html` can make a folder look safe while its archives
-still download by name.
+still download by name. It requests one file of each kind, archives first, up to
+five per folder and two folder levels down; a folder holding more is reported as
+not fully checked, never as clean.
+
+On multisite, the screen is for network administrators only: the scan covers the
+whole install, not one site.
 
 Before trusting any result, Exposure Audit requests a core WordPress file that is
 always public, with a new query string each scan so a CDN cache cannot answer for
@@ -113,6 +118,12 @@ does not follow links), and for an uploads folder too large to scan in full.
 A suspicious PHP file found elsewhere in uploads is still reported. Exposure Audit only requests your site's own addresses.
 
 == Changelog ==
+
+= 1.0.8 =
+* Security: the uploads check reads files with PHP's tokenizer, so comments no longer hide a dangerous call, and it knows many more of them (`system`, `exec`, `assert`, `popen`, backticks, `$f()`, `php://input` and others). It reads 1 MB of each file instead of 4 KB, also checks names like `x.php.jpg`, and reports `.htaccess`, `.user.ini` and `php.ini` files in uploads that make the server run PHP. It stops after 10 seconds and says the scan is incomplete.
+* Change: other PHP that runs code in uploads is now a WARN. Before, a PHP file with no known pattern read as OK.
+* Security: backup folders are tested with up to five files each, one of each kind, archives first, two folder levels down. Before, only the first file was requested, so a blocked log could hide a served archive. A folder with more than that is reported as not fully checked.
+* Security: on multisite, the screen, the rescan and the settings need a network administrator.
 
 = 1.0.7 =
 * Change: the server rule blocks more than it did. It now covers every dotfile (such as `.env`), not only `.git`, and leaves `/.well-known/` open; files ending in `.old`, `.swo`, `.sql.gz` or `~`; and anything in the content folder whose name starts with `backup-` or `backup_`. The scan checks the same things as before.
