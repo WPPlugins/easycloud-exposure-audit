@@ -211,6 +211,16 @@ class EasyCloud_EA_Scanner {
 
 	/** Request input that a file in uploads has no business reading. */
 	const SUPERGLOBALS = array( '$_post', '$_get', '$_request', '$_cookie', '$_files', '$_server', '$_env', '$globals' );
+
+	/**
+	 * Files plugins write into uploads that only send a 404, matched byte for
+	 * byte (CRLF allowed) so nothing can hide in one. WPForms 1.8.7+
+	 * (wpforms_create_index_php_file) puts this in its cache folders.
+	 */
+	const KNOWN_STUBS = array(
+		"<?php\nheader( \$_SERVER['SERVER_PROTOCOL'] . ' 404 Not Found' );\nheader( 'Status: 404 Not Found' );\n",
+	);
+
 	/** Most directory entries (files and folders) the uploads check walks. */
 	const UPLOADS_MAX_ENTRIES = 200000;
 
@@ -391,18 +401,19 @@ class EasyCloud_EA_Scanner {
 	}
 
 	/**
-	 * Classifies the start of a PHP-like file: "guard", "inert" (only tags,
-	 * comments and HTML), "suspicious" (a dangerous call or request input) or
-	 * "code" (anything else that runs). A file not read whole is never inert.
-	 * Same as Fleet Report 1.1.3, except that a file over TOKENIZE_BYTES is
-	 * matched as text, to bound memory; each plugin keeps its own copy (ADR 0001).
+	 * Classifies the start of a PHP-like file: "guard" (a halt guard or a
+	 * KNOWN_STUBS file), "inert" (only tags, comments and HTML), "suspicious"
+	 * (a dangerous call or request input) or "code" (anything else that runs).
+	 * A file not read whole is never inert. A file over TOKENIZE_BYTES is
+	 * matched as text, to bound memory. Same as Fleet Report 1.1.5; each plugin
+	 * keeps its own copy (ADR 0001).
 	 *
 	 * @param string $content  Start of the file.
 	 * @param bool   $complete Whether $content is the whole file.
 	 * @return string
 	 */
 	private static function classify( $content, $complete ) {
-		if ( self::is_halt_guard( $content ) ) {
+		if ( self::is_halt_guard( $content ) || in_array( str_replace( "\r\n", "\n", $content ), self::KNOWN_STUBS, true ) ) {
 			return 'guard';
 		}
 		if ( ! function_exists( 'token_get_all' ) || strlen( $content ) > self::TOKENIZE_BYTES ) {

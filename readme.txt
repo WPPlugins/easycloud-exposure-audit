@@ -4,7 +4,7 @@ Tags: security, hardening, xmlrpc, backup, nginx
 Requires at least: 5.8
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.8
+Stable tag: 1.0.9
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -118,6 +118,9 @@ does not follow links), and for an uploads folder too large to scan in full.
 A suspicious PHP file found elsewhere in uploads is still reported. Exposure Audit only requests your site's own addresses.
 
 == Changelog ==
+
+= 1.0.9 =
+* Fix: the `index.php` that WPForms writes into its cache folders (it only sends a 404) no longer fails the uploads check. Only an exact copy (LF or CRLF line endings) is skipped; any other content is judged as before.
 
 = 1.0.8 =
 * Security: the uploads check reads files with PHP's tokenizer, so comments no longer hide a dangerous call, and it knows many more of them (`system`, `exec`, `assert`, `popen`, backticks, `$f()`, `php://input` and others). It reads 1 MB of each file instead of 4 KB, also checks names like `x.php.jpg`, and reports `.htaccess`, `.user.ini` and `php.ini` files in uploads that make the server run PHP. It stops after 10 seconds and says the scan is incomplete.
